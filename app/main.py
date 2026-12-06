@@ -378,7 +378,7 @@ def run_due_notifications() -> dict:
             if already:
                 continue
             when = "today" if days_left == 0 else f"in {days_left} day{'s' if days_left != 1 else ''}"
-            title = f"IPTV expiry: {row['customer_name']}"
+            title = "IPTV subscription expiring"
             message = (
                 f"{row['customer_name']}'s {row['service_name']} subscription expires {when} "
                 f"({expiry.isoformat()}).\n"
