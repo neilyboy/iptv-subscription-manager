@@ -557,11 +557,11 @@ def setup(payload: SetupIn, response: Response) -> dict:
 @app.post("/api/login")
 def login(payload: LoginIn, request: Request, response: Response) -> dict:
     key = client_key(request)
+    if rate_limited(key):
+        raise HTTPException(429, "Too many attempts; wait a few minutes")
     if password_is_valid(payload.password):
         login_attempts.pop(key, None)
     else:
-        if rate_limited(key):
-            raise HTTPException(429, "Too many attempts; wait a few minutes")
         record_failed_login(key)
         raise HTTPException(401, "Incorrect password")
     response.set_cookie(
