@@ -1,0 +1,762 @@
+import hashlib
+import hmac
+import os
+import re
+import secrets
+import sqlite3
+import threading
+import time
+from datetime import date, datetime
+from pathlib import Path
+from typing import Optional
+from urllib.parse import quote
+
+import requests
+from cryptography.fernet import Fernet
+from fastapi import Cookie, Depends, FastAPI, HTTPException, Response, status
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = Path(os.getenv("DATA_DIR", BASE_DIR.parent / "data"))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+DB_PATH = DATA_DIR / "iptv-manager.db"
+SESSION_COOKIE = "iptv_manager_session"
+SESSION_TTL = 60 * 60 * 24 * 7
+
+DEFAULT_SETTINGS = {
+    "ntfy_server": "",
+    "ntfy_topic": "",
+    "ntfy_token": "",
+    "notifications_enabled": "true",
+    "reminder_days": "30,14,7,3,1,0",
+    "reminder_time": "09:00",
+    "app_url": "",
+    "last_notification_run": "",
+}
+
+login_attempts: dict[str, list[float]] = {}
+scheduler_started = False
+
+
+def db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def init_db() -> None:
+    with db() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS customers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                contact TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS subscriptions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+                service_name TEXT NOT NULL,
+                provider TEXT NOT NULL DEFAULT '',
+                host TEXT NOT NULL DEFAULT '',
+                username TEXT NOT NULL DEFAULT '',
+                password_encrypted TEXT NOT NULL DEFAULT '',
+                connections INTEGER NOT NULL DEFAULT 1,
+                start_date TEXT NOT NULL DEFAULT '',
+                expiry_date TEXT NOT NULL,
+                cost REAL,
+                renewal_url TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                reminder_days TEXT NOT NULL DEFAULT '',
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS notification_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                subscription_id INTEGER NOT NULL REFERENCES subscriptions(id) ON DELETE CASCADE,
+                expiry_date TEXT NOT NULL,
+                days_before INTEGER NOT NULL,
+                sent_at TEXT NOT NULL,
+                UNIQUE(subscription_id, expiry_date, days_before)
+            );
+            CREATE INDEX IF NOT EXISTS idx_subscriptions_expiry ON subscriptions(expiry_date);
+            CREATE INDEX IF NOT EXISTS idx_subscriptions_customer ON subscriptions(customer_id);
+            """
+        )
+        for key, value in DEFAULT_SETTINGS.items():
+            conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)", (key, value))
+        conn.execute(
+            "INSERT OR IGNORE INTO settings(key, value) VALUES('session_secret', ?)",
+            (secrets.token_urlsafe(48),),
+        )
+
+
+def get_setting(key: str, default: str = "") -> str:
+    with db() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def set_setting(key: str, value: str) -> None:
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+
+
+def all_settings() -> dict[str, str]:
+    with db() as conn:
+        rows = conn.execute("SELECT key, value FROM settings").fetchall()
+    data = dict(DEFAULT_SETTINGS)
+    data.update({row["key"]: row["value"] for row in rows})
+    return data
+
+
+def fernet() -> Fernet:
+    key = os.getenv("DATA_KEY", "").strip()
+    if not key:
+        key_path = DATA_DIR / ".data_key"
+        if key_path.exists():
+            key = key_path.read_text().strip()
+        else:
+            key = Fernet.generate_key().decode()
+            key_path.write_text(key)
+            key_path.chmod(0o600)
+    return Fernet(key.encode() if isinstance(key, str) else key)
+
+
+def encrypt_secret(value: str) -> str:
+    if not value:
+        return ""
+    return fernet().encrypt(value.encode()).decode()
+
+
+def decrypt_secret(value: str) -> str:
+    if not value:
+        return ""
+    try:
+        return fernet().decrypt(value.encode()).decode()
+    except Exception:
+        return ""
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_hex(16)
+    iterations = 240_000
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), iterations).hex()
+    return f"pbkdf2${iterations}${salt}${digest}"
+
+
+def verify_stored_password(password: str, stored: str) -> bool:
+    try:
+        _, iterations, salt, expected = stored.split("$", 3)
+        digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), int(iterations)).hex()
+        return hmac.compare_digest(digest, expected)
+    except Exception:
+        return False
+
+
+def password_is_valid(password: str) -> bool:
+    env_password = os.getenv("ADMIN_PASSWORD")
+    if env_password is not None:
+        return hmac.compare_digest(password, env_password)
+    stored = get_setting("admin_password_hash")
+    return bool(stored) and verify_stored_password(password, stored)
+
+
+def needs_setup() -> bool:
+    return os.getenv("ADMIN_PASSWORD") is None and not get_setting("admin_password_hash")
+
+
+def sign(value: str) -> str:
+    secret = get_setting("session_secret")
+    return hmac.new(secret.encode(), value.encode(), hashlib.sha256).hexdigest()
+
+
+def make_session() -> str:
+    expiry = str(int(time.time()) + SESSION_TTL)
+    return f"{expiry}.{sign(expiry)}"
+
+
+def valid_session(token: Optional[str]) -> bool:
+    if not token or "." not in token:
+        return False
+    expiry, supplied_sig = token.rsplit(".", 1)
+    if not hmac.compare_digest(sign(expiry), supplied_sig):
+        return False
+    try:
+        return int(expiry) > int(time.time())
+    except ValueError:
+        return False
+
+
+def require_auth(session: Optional[str] = Cookie(default=None, alias=SESSION_COOKIE)) -> None:
+    if not valid_session(session):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
+
+
+def client_key() -> str:
+    return "local"
+
+
+def rate_limited() -> bool:
+    now = time.time()
+    attempts = [t for t in login_attempts.get(client_key(), []) if now - t < 300]
+    login_attempts[client_key()] = attempts
+    return len(attempts) >= 8
+
+
+class LoginIn(BaseModel):
+    password: str
+
+
+class SetupIn(BaseModel):
+    password: str = Field(min_length=8, max_length=200)
+
+
+class CustomerIn(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    contact: str = ""
+    notes: str = ""
+
+
+class SubscriptionIn(BaseModel):
+    customer_id: int
+    service_name: str = Field(min_length=1, max_length=160)
+    provider: str = ""
+    host: str = ""
+    username: str = ""
+    password: str = ""
+    connections: int = Field(default=1, ge=1, le=100)
+    start_date: str = ""
+    expiry_date: str = Field(min_length=10, max_length=10)
+    cost: Optional[float] = Field(default=None, ge=0)
+    renewal_url: str = ""
+    notes: str = ""
+    reminder_days: str = ""
+    active: bool = True
+
+
+class SettingsIn(BaseModel):
+    ntfy_server: Optional[str] = None
+    ntfy_topic: Optional[str] = None
+    ntfy_token: Optional[str] = None
+    notifications_enabled: Optional[bool] = None
+    reminder_days: Optional[str] = None
+    reminder_time: Optional[str] = None
+    app_url: Optional[str] = None
+
+
+def now_iso() -> str:
+    return datetime.utcnow().isoformat(timespec="seconds") + "Z"
+
+
+def row_to_customer(row: sqlite3.Row) -> dict:
+    return {k: row[k] for k in row.keys()}
+
+
+def row_to_subscription(row: sqlite3.Row) -> dict:
+    item = {k: row[k] for k in row.keys() if k != "password_encrypted"}
+    item["active"] = bool(item["active"])
+    item["has_password"] = bool(row["password_encrypted"])
+    today = date.today()
+    try:
+        item["days_left"] = (date.fromisoformat(row["expiry_date"]) - today).days
+    except ValueError:
+        item["days_left"] = None
+    return item
+
+
+def parse_reminder_days(value: str) -> list[int]:
+    days: list[int] = []
+    for part in value.replace(" ", "").split(","):
+        if not part:
+            continue
+        try:
+            day = int(part)
+        except ValueError:
+            continue
+        if 0 <= day <= 365 and day not in days:
+            days.append(day)
+    return sorted(days, reverse=True)
+
+
+def validate_date(value: str, field: str) -> None:
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        raise HTTPException(422, f"{field} must be a valid YYYY-MM-DD date")
+
+
+def ntfy_configured(settings: dict[str, str]) -> bool:
+    return bool(settings.get("ntfy_server") and settings.get("ntfy_topic"))
+
+
+def publish_ntfy(title: str, message: str, priority: int = 3, tags: str = "tv") -> tuple[bool, str]:
+    settings = all_settings()
+    if not ntfy_configured(settings):
+        return False, "ntfy server and topic are not configured"
+    server = settings["ntfy_server"].rstrip("/")
+    topic = quote(settings["ntfy_topic"], safe="")
+    headers = {
+        "Title": title,
+        "Priority": str(max(1, min(5, priority))),
+        "Tags": tags,
+    }
+    if settings.get("app_url"):
+        headers["Click"] = settings["app_url"]
+    if settings.get("ntfy_token"):
+        headers["Authorization"] = f"Bearer {settings['ntfy_token']}"
+    try:
+        response = requests.post(
+            f"{server}/{topic}",
+            data=message.encode("utf-8"),
+            headers=headers,
+            timeout=12,
+        )
+        if 200 <= response.status_code < 300:
+            return True, "Notification sent"
+        return False, f"ntfy returned HTTP {response.status_code}"
+    except requests.RequestException as exc:
+        return False, f"ntfy request failed: {exc.__class__.__name__}"
+
+
+def notification_priority(days_left: int) -> int:
+    if days_left <= 0:
+        return 5
+    if days_left <= 3:
+        return 4
+    if days_left <= 14:
+        return 3
+    return 2
+
+
+def run_due_notifications() -> dict:
+    settings = all_settings()
+    if settings.get("notifications_enabled", "true").lower() != "true":
+        return {"sent": 0, "skipped": "notifications disabled"}
+    if not ntfy_configured(settings):
+        return {"sent": 0, "skipped": "ntfy not configured"}
+
+    today = date.today()
+    sent = 0
+    errors: list[str] = []
+    with db() as conn:
+        rows = conn.execute(
+            """
+            SELECT s.*, c.name AS customer_name
+            FROM subscriptions s JOIN customers c ON c.id = s.customer_id
+            WHERE s.active = 1
+            """
+        ).fetchall()
+        for row in rows:
+            try:
+                expiry = date.fromisoformat(row["expiry_date"])
+            except ValueError:
+                continue
+            days_left = (expiry - today).days
+            configured_days = row["reminder_days"] or settings["reminder_days"]
+            thresholds = parse_reminder_days(configured_days)
+            if days_left not in thresholds:
+                continue
+            already = conn.execute(
+                "SELECT 1 FROM notification_log WHERE subscription_id = ? AND expiry_date = ? AND days_before = ?",
+                (row["id"], row["expiry_date"], days_left),
+            ).fetchone()
+            if already:
+                continue
+            when = "today" if days_left == 0 else f"in {days_left} day{'s' if days_left != 1 else ''}"
+            title = f"IPTV expiry: {row['customer_name']}"
+            message = (
+                f"{row['customer_name']}'s {row['service_name']} subscription expires {when} "
+                f"({expiry.isoformat()}).\n"
+                f"Connections: {row['connections']}"
+            )
+            if row["username"]:
+                message += f"\nUsername: {row['username']}"
+            ok, detail = publish_ntfy(title, message, notification_priority(days_left), "warning,tv")
+            if ok:
+                conn.execute(
+                    "INSERT OR IGNORE INTO notification_log(subscription_id, expiry_date, days_before, sent_at) VALUES(?, ?, ?, ?)",
+                    (row["id"], row["expiry_date"], days_left, now_iso()),
+                )
+                sent += 1
+            else:
+                errors.append(f"{row['customer_name']}: {detail}")
+    result = {"sent": sent}
+    if errors:
+        result["errors"] = errors
+    return result
+
+
+def notification_scheduler() -> None:
+    while True:
+        try:
+            settings = all_settings()
+            if settings.get("notifications_enabled", "true").lower() == "true" and ntfy_configured(settings):
+                reminder_time = settings.get("reminder_time", "09:00")
+                now = datetime.now()
+                current = now.strftime("%H:%M")
+                today = now.date().isoformat()
+                if current >= reminder_time and settings.get("last_notification_run") != today:
+                    set_setting("last_notification_run", today)
+                    run_due_notifications()
+        except Exception:
+            pass
+        time.sleep(30)
+
+
+app = FastAPI(title="IPTV Subscription Manager", version="1.0.0")
+app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
+
+
+@app.on_event("startup")
+def startup() -> None:
+    global scheduler_started
+    init_db()
+    if not scheduler_started:
+        scheduler_started = True
+        threading.Thread(target=notification_scheduler, daemon=True).start()
+
+
+@app.get("/")
+def index() -> FileResponse:
+    return FileResponse(BASE_DIR / "static" / "index.html")
+
+
+@app.get("/api/health")
+def health() -> dict:
+    return {"ok": True}
+
+
+@app.get("/api/auth/status")
+def auth_status(session: Optional[str] = Cookie(default=None, alias=SESSION_COOKIE)) -> dict:
+    return {"authenticated": valid_session(session), "setup_required": needs_setup()}
+
+
+@app.post("/api/setup")
+def setup(payload: SetupIn, response: Response) -> dict:
+    if not needs_setup():
+        raise HTTPException(409, "Setup is already complete")
+    set_setting("admin_password_hash", hash_password(payload.password))
+    response.set_cookie(
+        SESSION_COOKIE,
+        make_session(),
+        max_age=SESSION_TTL,
+        httponly=True,
+        samesite="lax",
+        secure=os.getenv("COOKIE_SECURE", "false").lower() == "true",
+    )
+    return {"ok": True}
+
+
+@app.post("/api/login")
+def login(payload: LoginIn, response: Response) -> dict:
+    if rate_limited():
+        raise HTTPException(429, "Too many attempts; wait a few minutes")
+    if not password_is_valid(payload.password):
+        login_attempts.setdefault(client_key(), []).append(time.time())
+        raise HTTPException(401, "Incorrect password")
+    response.set_cookie(
+        SESSION_COOKIE,
+        make_session(),
+        max_age=SESSION_TTL,
+        httponly=True,
+        samesite="lax",
+        secure=os.getenv("COOKIE_SECURE", "false").lower() == "true",
+    )
+    return {"ok": True}
+
+
+@app.post("/api/logout")
+def logout(response: Response) -> dict:
+    response.delete_cookie(SESSION_COOKIE)
+    return {"ok": True}
+
+
+@app.get("/api/customers")
+def list_customers(_: None = Depends(require_auth)) -> list[dict]:
+    with db() as conn:
+        rows = conn.execute(
+            """
+            SELECT c.*, COUNT(s.id) AS subscription_count
+            FROM customers c LEFT JOIN subscriptions s ON s.customer_id = c.id
+            GROUP BY c.id ORDER BY lower(c.name)
+            """
+        ).fetchall()
+    return [row_to_customer(row) for row in rows]
+
+
+@app.post("/api/customers", status_code=201)
+def create_customer(payload: CustomerIn, _: None = Depends(require_auth)) -> dict:
+    ts = now_iso()
+    with db() as conn:
+        cur = conn.execute(
+            "INSERT INTO customers(name, contact, notes, created_at, updated_at) VALUES(?, ?, ?, ?, ?)",
+            (payload.name.strip(), payload.contact.strip(), payload.notes.strip(), ts, ts),
+        )
+        row = conn.execute("SELECT *, 0 AS subscription_count FROM customers WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return row_to_customer(row)
+
+
+@app.put("/api/customers/{customer_id}")
+def update_customer(customer_id: int, payload: CustomerIn, _: None = Depends(require_auth)) -> dict:
+    with db() as conn:
+        cur = conn.execute(
+            "UPDATE customers SET name = ?, contact = ?, notes = ?, updated_at = ? WHERE id = ?",
+            (payload.name.strip(), payload.contact.strip(), payload.notes.strip(), now_iso(), customer_id),
+        )
+        if cur.rowcount == 0:
+            raise HTTPException(404, "Customer not found")
+        row = conn.execute(
+            """
+            SELECT c.*, COUNT(s.id) AS subscription_count
+            FROM customers c LEFT JOIN subscriptions s ON s.customer_id = c.id
+            WHERE c.id = ? GROUP BY c.id
+            """,
+            (customer_id,),
+        ).fetchone()
+    return row_to_customer(row)
+
+
+@app.delete("/api/customers/{customer_id}")
+def delete_customer(customer_id: int, _: None = Depends(require_auth)) -> dict:
+    with db() as conn:
+        cur = conn.execute("DELETE FROM customers WHERE id = ?", (customer_id,))
+    if cur.rowcount == 0:
+        raise HTTPException(404, "Customer not found")
+    return {"ok": True}
+
+
+@app.get("/api/subscriptions")
+def list_subscriptions(_: None = Depends(require_auth)) -> list[dict]:
+    with db() as conn:
+        rows = conn.execute(
+            """
+            SELECT s.*, c.name AS customer_name
+            FROM subscriptions s JOIN customers c ON c.id = s.customer_id
+            ORDER BY s.expiry_date ASC
+            """
+        ).fetchall()
+    return [row_to_subscription(row) for row in rows]
+
+
+def validate_subscription_payload(payload: SubscriptionIn) -> None:
+    validate_date(payload.expiry_date, "expiry_date")
+    if payload.start_date:
+        validate_date(payload.start_date, "start_date")
+    if payload.reminder_days.strip() and not parse_reminder_days(payload.reminder_days):
+        raise HTTPException(422, "reminder_days must contain comma-separated numbers from 0 to 365")
+
+
+def insert_subscription(payload: SubscriptionIn) -> int:
+    validate_subscription_payload(payload)
+    ts = now_iso()
+    with db() as conn:
+        customer = conn.execute("SELECT id FROM customers WHERE id = ?", (payload.customer_id,)).fetchone()
+        if not customer:
+            raise HTTPException(422, "Customer does not exist")
+        cur = conn.execute(
+            """
+            INSERT INTO subscriptions(
+                customer_id, service_name, provider, host, username, password_encrypted,
+                connections, start_date, expiry_date, cost, renewal_url, notes, reminder_days,
+                active, created_at, updated_at
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                payload.customer_id,
+                payload.service_name.strip(),
+                payload.provider.strip(),
+                payload.host.strip(),
+                payload.username.strip(),
+                encrypt_secret(payload.password),
+                payload.connections,
+                payload.start_date,
+                payload.expiry_date,
+                payload.cost,
+                payload.renewal_url.strip(),
+                payload.notes.strip(),
+                payload.reminder_days.strip(),
+                1 if payload.active else 0,
+                ts,
+                ts,
+            ),
+        )
+        return int(cur.lastrowid)
+
+
+@app.post("/api/subscriptions", status_code=201)
+def create_subscription(payload: SubscriptionIn, _: None = Depends(require_auth)) -> dict:
+    subscription_id = insert_subscription(payload)
+    with db() as conn:
+        row = conn.execute(
+            """
+            SELECT s.*, c.name AS customer_name FROM subscriptions s
+            JOIN customers c ON c.id = s.customer_id WHERE s.id = ?
+            """,
+            (subscription_id,),
+        ).fetchone()
+    return row_to_subscription(row)
+
+
+@app.put("/api/subscriptions/{subscription_id}")
+def update_subscription(subscription_id: int, payload: SubscriptionIn, _: None = Depends(require_auth)) -> dict:
+    validate_subscription_payload(payload)
+    with db() as conn:
+        customer = conn.execute("SELECT id FROM customers WHERE id = ?", (payload.customer_id,)).fetchone()
+        if not customer:
+            raise HTTPException(422, "Customer does not exist")
+        cur = conn.execute(
+            """
+            UPDATE subscriptions SET
+                customer_id = ?, service_name = ?, provider = ?, host = ?, username = ?,
+                password_encrypted = ?, connections = ?, start_date = ?, expiry_date = ?, cost = ?,
+                renewal_url = ?, notes = ?, reminder_days = ?, active = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                payload.customer_id,
+                payload.service_name.strip(),
+                payload.provider.strip(),
+                payload.host.strip(),
+                payload.username.strip(),
+                encrypt_secret(payload.password),
+                payload.connections,
+                payload.start_date,
+                payload.expiry_date,
+                payload.cost,
+                payload.renewal_url.strip(),
+                payload.notes.strip(),
+                payload.reminder_days.strip(),
+                1 if payload.active else 0,
+                now_iso(),
+                subscription_id,
+            ),
+        )
+        if cur.rowcount == 0:
+            raise HTTPException(404, "Subscription not found")
+        row = conn.execute(
+            """
+            SELECT s.*, c.name AS customer_name FROM subscriptions s
+            JOIN customers c ON c.id = s.customer_id WHERE s.id = ?
+            """,
+            (subscription_id,),
+        ).fetchone()
+    return row_to_subscription(row)
+
+
+@app.delete("/api/subscriptions/{subscription_id}")
+def delete_subscription(subscription_id: int, _: None = Depends(require_auth)) -> dict:
+    with db() as conn:
+        cur = conn.execute("DELETE FROM subscriptions WHERE id = ?", (subscription_id,))
+    if cur.rowcount == 0:
+        raise HTTPException(404, "Subscription not found")
+    return {"ok": True}
+
+
+@app.get("/api/subscriptions/{subscription_id}/password")
+def reveal_password(subscription_id: int, _: None = Depends(require_auth)) -> dict:
+    with db() as conn:
+        row = conn.execute("SELECT password_encrypted FROM subscriptions WHERE id = ?", (subscription_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Subscription not found")
+    return {"password": decrypt_secret(row["password_encrypted"])}
+
+
+@app.get("/api/dashboard")
+def dashboard(_: None = Depends(require_auth)) -> dict:
+    subscriptions = list_subscriptions(_)
+    active = [s for s in subscriptions if s["active"]]
+    expiring = [s for s in active if s["days_left"] is not None and 0 <= s["days_left"] <= 30]
+    expired = [s for s in active if s["days_left"] is not None and s["days_left"] < 0]
+    with db() as conn:
+        customers = conn.execute("SELECT COUNT(*) AS count FROM customers").fetchone()["count"]
+    return {
+        "customers": customers,
+        "active_subscriptions": len(active),
+        "expiring_30_days": len(expiring),
+        "expired": len(expired),
+        "connections": sum(int(s["connections"] or 0) for s in active),
+        "upcoming": sorted(expiring + expired, key=lambda item: item["days_left"] if item["days_left"] is not None else 9999)[:12],
+    }
+
+
+@app.get("/api/settings")
+def get_settings(_: None = Depends(require_auth)) -> dict:
+    settings = all_settings()
+    return {
+        "ntfy_server": settings.get("ntfy_server", ""),
+        "ntfy_topic": settings.get("ntfy_topic", ""),
+        "ntfy_token_configured": bool(settings.get("ntfy_token")),
+        "notifications_enabled": settings.get("notifications_enabled", "true").lower() == "true",
+        "reminder_days": settings.get("reminder_days", DEFAULT_SETTINGS["reminder_days"]),
+        "reminder_time": settings.get("reminder_time", "09:00"),
+        "app_url": settings.get("app_url", ""),
+    }
+
+
+def validate_settings(values: dict) -> None:
+    for key in ("ntfy_server", "app_url"):
+        value = values.get(key)
+        if value and not re.match(r"^https?://", value):
+            raise HTTPException(422, f"{key} must start with http:// or https://")
+    topic = values.get("ntfy_topic")
+    if topic and not re.fullmatch(r"[A-Za-z0-9_-]{4,128}", topic):
+        raise HTTPException(422, "ntfy topic must be 4-128 letters, numbers, underscores, or hyphens")
+    reminder_time = values.get("reminder_time")
+    if reminder_time is not None and not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", reminder_time):
+        raise HTTPException(422, "reminder_time must be HH:MM")
+    reminder_days = values.get("reminder_days")
+    if reminder_days is not None and not parse_reminder_days(reminder_days):
+        raise HTTPException(422, "reminder_days must contain at least one number from 0 to 365")
+
+
+@app.put("/api/settings")
+def update_settings(payload: SettingsIn, _: None = Depends(require_auth)) -> dict:
+    values = payload.model_dump(exclude_unset=True)
+    validate_settings(values)
+    mapping = {
+        "ntfy_server": str,
+        "ntfy_topic": str,
+        "ntfy_token": str,
+        "reminder_days": str,
+        "reminder_time": str,
+        "app_url": str,
+    }
+    for key, caster in mapping.items():
+        if key in values and values[key] is not None:
+            set_setting(key, caster(values[key]).strip())
+    if "notifications_enabled" in values and values["notifications_enabled"] is not None:
+        set_setting("notifications_enabled", "true" if values["notifications_enabled"] else "false")
+    return get_settings(_)
+
+
+@app.post("/api/notifications/test")
+def test_notification(_: None = Depends(require_auth)) -> dict:
+    ok, detail = publish_ntfy(
+        "IPTV Manager test",
+        "Your IPTV Subscription Manager ntfy notifications are configured correctly.",
+        3,
+        "white_check_mark,tv",
+    )
+    if not ok:
+        raise HTTPException(502, detail)
+    return {"ok": True, "message": detail}
+
+
+@app.post("/api/notifications/run")
+def run_notifications_now(_: None = Depends(require_auth)) -> dict:
+    return run_due_notifications()

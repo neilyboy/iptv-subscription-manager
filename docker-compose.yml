@@ -1,0 +1,22 @@
+services:
+  iptv-manager:
+    build: .
+    container_name: iptv-subscription-manager
+    restart: unless-stopped
+    ports:
+      - "8010:8000"
+    environment:
+      DATA_DIR: /data
+      TZ: America/Chicago
+      # Set this to true when serving through HTTPS.
+      COOKIE_SECURE: "false"
+      # Optional: use a fixed encryption key so it can be backed up separately.
+      # Generate with: python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+      # DATA_KEY: ""
+      # Optional: set this instead of completing first-run setup in the UI.
+      # ADMIN_PASSWORD: ""
+    volumes:
+      - iptv-manager-data:/data
+
+volumes:
+  iptv-manager-data:
