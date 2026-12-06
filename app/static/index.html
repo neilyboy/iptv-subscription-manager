@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>IPTV Subscription Manager</title>
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
+  <meta name="theme-color" content="#07110c">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div id="auth-view" class="auth-shell hidden">
+    <div class="auth-card">
+      <div class="brand-mark">▲</div>
+      <h1>IPTV Manager</h1>
+      <p id="auth-copy">Sign in to manage subscriptions.</p>
+      <form id="auth-form">
+        <label id="setup-token-field" class="hidden">
+          Setup code
+          <input id="auth-setup-token" type="password" autocomplete="off">
+        </label>
+        <p id="setup-token-help" class="muted small hidden">Find the one-time setup code in <code>data/setup_token</code> on the host, or in Docker with <code>docker compose exec iptv-manager cat /data/setup_token</code>.</p>
+        <label>
+          Password
+          <input id="auth-password" type="password" autocomplete="current-password" required>
+        </label>
+        <button class="primary full" type="submit"><span id="auth-button">Sign in</span></button>
+      </form>
+      <p class="muted small">Credentials stay in your self-hosted database. Passwords you store for services are encrypted at rest.</p>
+    </div>
+  </div>
+
+  <div id="app" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">▲</div>
+        <div>
+          <strong>IPTV Manager</strong>
+          <span>subscriptions</span>
+        </div>
+      </div>
+      <nav>
+        <button class="nav active" data-tab="dashboard">Dashboard</button>
+        <button class="nav" data-tab="customers">People</button>
+        <button class="nav" data-tab="services">Services</button>
+        <button class="nav" data-tab="settings">Settings</button>
+      </nav>
+      <button id="logout" class="ghost logout">Sign out</button>
+    </aside>
+
+    <main>
+      <header class="topbar">
+        <div>
+          <h1 id="page-title">Dashboard</h1>
+          <p id="page-subtitle">Renewals, connections, and expiry alerts at a glance.</p>
+        </div>
+        <div class="top-actions">
+          <input id="global-search" type="search" placeholder="Search people or services">
+          <button id="quick-add" class="primary">Add service</button>
+        </div>
+      </header>
+
+      <section id="dashboard" class="tab active">
+        <div id="stats" class="stats-grid"></div>
+        <div class="panel">
+          <div class="panel-heading">
+            <div>
+              <h2>Upcoming expirations</h2>
+              <p>Next 30 days plus anything already overdue.</p>
+            </div>
+            <button class="ghost" data-action="run-notifications">Run reminders</button>
+          </div>
+          <div id="upcoming-list" class="upcoming-list"></div>
+        </div>
+      </section>
+
+      <section id="customers" class="tab">
+        <div class="panel">
+          <div class="panel-heading">
+            <div>
+              <h2>People</h2>
+              <p>Friends and family whose services you manage.</p>
+            </div>
+            <button class="primary" data-action="new-customer">Add person</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Name</th><th>Contact</th><th>Services</th><th>Notes</th><th></th></tr></thead>
+              <tbody id="customers-table"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section id="services" class="tab">
+        <div class="panel">
+          <div class="panel-heading">
+            <div>
+              <h2>Services</h2>
+              <p>Hosts, credentials, connections, renewal dates, and reminder overrides.</p>
+            </div>
+            <button class="primary" data-action="new-subscription">Add service</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Person</th><th>Service</th><th>Access</th><th>Connections</th><th>Expires</th><th>Status</th><th></th></tr></thead>
+              <tbody id="services-table"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section id="settings" class="tab">
+        <div class="settings-grid">
+          <form id="settings-form" class="panel settings-panel">
+            <div class="panel-heading compact">
+              <div>
+                <h2>Notifications</h2>
+                <p>Use your own ntfy server or any standard ntfy instance.</p>
+              </div>
+            </div>
+            <label class="switch-row">
+              <span><strong>Enable reminders</strong><small>Daily checks for expiring subscriptions</small></span>
+              <input id="notifications-enabled" type="checkbox">
+            </label>
+            <label>ntfy server URL<input id="ntfy-server" placeholder="https://ntfy.example.com"></label>
+            <div class="input-action">
+              <label>ntfy topic<input id="ntfy-topic" placeholder="choose-a-long-random-topic"></label>
+              <button class="ghost" type="button" data-action="generate-topic">Generate</button>
+            </div>
+            <label>ntfy access token<input id="ntfy-token" type="password" autocomplete="off" placeholder="Leave blank to keep existing token"></label>
+            <div class="two-col">
+              <label>Reminder time<input id="reminder-time" type="time"></label>
+              <label>Reminder days<input id="reminder-days" placeholder="30,14,7,3,1,0"></label>
+            </div>
+            <label>Public app URL<input id="app-url" placeholder="https://iptv.example.com"></label>
+            <div class="button-row">
+              <button class="primary" type="submit">Save settings</button>
+              <button class="ghost" type="button" data-action="test-notification">Send test</button>
+              <button class="ghost" type="button" data-action="run-notifications">Run now</button>
+            </div>
+          </form>
+
+          <div class="panel help-panel">
+            <h2>ntfy setup</h2>
+            <ol>
+              <li>Enter your ntfy server URL and choose a long, random topic.</li>
+              <li>Save settings, then use <strong>Send test</strong>.</li>
+              <li>On your phone, install the ntfy app and subscribe to the same topic on the same server.</li>
+              <li>Use per-service reminder overrides when someone needs a different schedule.</li>
+            </ol>
+            <p class="muted">No provider URLs, customer names, credentials, or notification topics are included in this repository. Everything is configured after deployment.</p>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="modal-root"></div>
+  <div id="toast-root"></div>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>
