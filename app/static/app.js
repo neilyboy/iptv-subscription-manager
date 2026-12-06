@@ -403,7 +403,12 @@ async function handleAction(button) {
     try {
       const result = await api('/api/notifications/run', { method: 'POST', body: '{}' });
       const suffix = result.skipped ? ` (${result.skipped})` : '';
-      toast(`Reminder check finished: ${result.sent || 0} sent${suffix}`);
+      if (result.failed) {
+        const firstError = result.errors?.[0] ? ` First error: ${result.errors[0]}` : '';
+        toast(`Reminder check finished: ${result.sent || 0} sent, ${result.failed} failed${suffix}.${firstError}`, 'error');
+      } else {
+        toast(`Reminder check finished: ${result.sent || 0} sent${suffix}`);
+      }
     } catch (error) { toast(error.message, 'error'); }
   }
 }
