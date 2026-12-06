@@ -13,7 +13,7 @@ from urllib.parse import quote
 
 import requests
 from cryptography.fernet import Fernet
-from fastapi import Cookie, Depends, FastAPI, HTTPException, Response, status
+from fastapi import Cookie, Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -22,6 +22,7 @@ BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.getenv("DATA_DIR", BASE_DIR.parent / "data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "iptv-manager.db"
+SETUP_TOKEN_PATH = DATA_DIR / "setup_token"
 SESSION_COOKIE = "iptv_manager_session"
 SESSION_TTL = 60 * 60 * 24 * 7
 
@@ -34,6 +35,8 @@ DEFAULT_SETTINGS = {
     "reminder_time": "09:00",
     "app_url": "",
     "last_notification_run": "",
+    "last_notification_attempt": "",
+    "session_version": "1",
 }
 
 login_attempts: dict[str, list[float]] = {}
@@ -102,6 +105,19 @@ def init_db() -> None:
         )
 
 
+def secure_data_permissions() -> None:
+    try:
+        DATA_DIR.chmod(0o700)
+    except PermissionError:
+        pass
+    for path in [DATA_DIR / ".data_key", SETUP_TOKEN_PATH, *DATA_DIR.glob("iptv-manager.db*")]:
+        try:
+            if path.exists():
+                path.chmod(0o600)
+        except PermissionError:
+            pass
+
+
 def get_setting(key: str, default: str = "") -> str:
     with db() as conn:
         row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
@@ -148,8 +164,8 @@ def decrypt_secret(value: str) -> str:
         return ""
     try:
         return fernet().decrypt(value.encode()).decode()
-    except Exception:
-        return ""
+    except Exception as exc:
+        raise ValueError("Stored password cannot be decrypted") from exc
 
 
 def hash_password(password: str) -> str:
@@ -168,16 +184,37 @@ def verify_stored_password(password: str, stored: str) -> bool:
         return False
 
 
+def configured_admin_password() -> Optional[str]:
+    value = os.getenv("ADMIN_PASSWORD")
+    return value if value else None
+
+
 def password_is_valid(password: str) -> bool:
-    env_password = os.getenv("ADMIN_PASSWORD")
+    env_password = configured_admin_password()
     if env_password is not None:
-        return hmac.compare_digest(password, env_password)
+        return hmac.compare_digest(password.encode("utf-8"), env_password.encode("utf-8"))
     stored = get_setting("admin_password_hash")
     return bool(stored) and verify_stored_password(password, stored)
 
 
 def needs_setup() -> bool:
-    return os.getenv("ADMIN_PASSWORD") is None and not get_setting("admin_password_hash")
+    return configured_admin_password() is None and not get_setting("admin_password_hash")
+
+
+def ensure_setup_token() -> None:
+    if not needs_setup() or os.getenv("SETUP_TOKEN") or SETUP_TOKEN_PATH.exists():
+        return
+    SETUP_TOKEN_PATH.write_text(secrets.token_urlsafe(24))
+    SETUP_TOKEN_PATH.chmod(0o600)
+
+
+def setup_token_is_valid(supplied: str) -> bool:
+    expected = os.getenv("SETUP_TOKEN", "").strip()
+    if not expected and SETUP_TOKEN_PATH.exists():
+        expected = SETUP_TOKEN_PATH.read_text().strip()
+    return bool(expected and supplied) and hmac.compare_digest(
+        supplied.encode("utf-8"), expected.encode("utf-8")
+    )
 
 
 def sign(value: str) -> str:
@@ -185,16 +222,27 @@ def sign(value: str) -> str:
     return hmac.new(secret.encode(), value.encode(), hashlib.sha256).hexdigest()
 
 
+def session_version() -> str:
+    return get_setting("session_version", "1")
+
+
 def make_session() -> str:
     expiry = str(int(time.time()) + SESSION_TTL)
-    return f"{expiry}.{sign(expiry)}"
+    payload = f"{expiry}.{session_version()}"
+    return f"{payload}.{sign(payload)}"
 
 
 def valid_session(token: Optional[str]) -> bool:
-    if not token or "." not in token:
+    if not token:
         return False
-    expiry, supplied_sig = token.rsplit(".", 1)
-    if not hmac.compare_digest(sign(expiry), supplied_sig):
+    parts = token.split(".")
+    if len(parts) != 3:
+        return False
+    expiry, version, supplied_sig = parts
+    if version != session_version():
+        return False
+    payload = f"{expiry}.{version}"
+    if not hmac.compare_digest(sign(payload), supplied_sig):
         return False
     try:
         return int(expiry) > int(time.time())
@@ -202,20 +250,32 @@ def valid_session(token: Optional[str]) -> bool:
         return False
 
 
+def invalidate_sessions() -> None:
+    try:
+        version = int(session_version()) + 1
+    except ValueError:
+        version = int(time.time())
+    set_setting("session_version", str(version))
+
+
 def require_auth(session: Optional[str] = Cookie(default=None, alias=SESSION_COOKIE)) -> None:
     if not valid_session(session):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
 
 
-def client_key() -> str:
-    return "local"
+def client_key(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
 
 
-def rate_limited() -> bool:
+def rate_limited(key: str) -> bool:
     now = time.time()
-    attempts = [t for t in login_attempts.get(client_key(), []) if now - t < 300]
-    login_attempts[client_key()] = attempts
+    attempts = [t for t in login_attempts.get(key, []) if now - t < 300]
+    login_attempts[key] = attempts
     return len(attempts) >= 8
+
+
+def record_failed_login(key: str) -> None:
+    login_attempts.setdefault(key, []).append(time.time())
 
 
 class LoginIn(BaseModel):
@@ -224,6 +284,7 @@ class LoginIn(BaseModel):
 
 class SetupIn(BaseModel):
     password: str = Field(min_length=8, max_length=200)
+    setup_token: str = Field(default="", max_length=200)
 
 
 class CustomerIn(BaseModel):
@@ -238,7 +299,7 @@ class SubscriptionIn(BaseModel):
     provider: str = ""
     host: str = ""
     username: str = ""
-    password: str = ""
+    password: Optional[str] = None
     connections: int = Field(default=1, ge=1, le=100)
     start_date: str = ""
     expiry_date: str = Field(min_length=10, max_length=10)
@@ -329,7 +390,7 @@ def publish_ntfy(title: str, message: str, priority: int = 3, tags: str = "tv") 
         if 200 <= response.status_code < 300:
             return True, "Notification sent"
         return False, f"ntfy returned HTTP {response.status_code}"
-    except requests.RequestException as exc:
+    except Exception as exc:
         return False, f"ntfy request failed: {exc.__class__.__name__}"
 
 
@@ -361,47 +422,51 @@ def run_due_notifications() -> dict:
             WHERE s.active = 1
             """
         ).fetchall()
-        for row in rows:
-            try:
-                expiry = date.fromisoformat(row["expiry_date"])
-            except ValueError:
-                continue
-            days_left = (expiry - today).days
-            configured_days = row["reminder_days"] or settings["reminder_days"]
-            thresholds = parse_reminder_days(configured_days)
-            if days_left not in thresholds:
-                continue
+
+    for row in rows:
+        try:
+            expiry = date.fromisoformat(row["expiry_date"])
+        except ValueError:
+            continue
+        days_left = (expiry - today).days
+        configured_days = row["reminder_days"] or settings["reminder_days"]
+        thresholds = parse_reminder_days(configured_days)
+        if days_left not in thresholds:
+            continue
+        with db() as conn:
             already = conn.execute(
                 "SELECT 1 FROM notification_log WHERE subscription_id = ? AND expiry_date = ? AND days_before = ?",
                 (row["id"], row["expiry_date"], days_left),
             ).fetchone()
-            if already:
-                continue
-            when = "today" if days_left == 0 else f"in {days_left} day{'s' if days_left != 1 else ''}"
-            title = "IPTV subscription expiring"
-            message = (
-                f"{row['customer_name']}'s {row['service_name']} subscription expires {when} "
-                f"({expiry.isoformat()}).\n"
-                f"Connections: {row['connections']}"
-            )
-            if row["username"]:
-                message += f"\nUsername: {row['username']}"
-            ok, detail = publish_ntfy(title, message, notification_priority(days_left), "warning,tv")
-            if ok:
+        if already:
+            continue
+        when = "today" if days_left == 0 else f"in {days_left} day{'s' if days_left != 1 else ''}"
+        title = "IPTV subscription expiring"
+        message = (
+            f"{row['customer_name']}'s {row['service_name']} subscription expires {when} "
+            f"({expiry.isoformat()}).\n"
+            f"Connections: {row['connections']}"
+        )
+        if row["username"]:
+            message += f"\nUsername: {row['username']}"
+        ok, detail = publish_ntfy(title, message, notification_priority(days_left), "warning,tv")
+        if ok:
+            with db() as conn:
                 conn.execute(
                     "INSERT OR IGNORE INTO notification_log(subscription_id, expiry_date, days_before, sent_at) VALUES(?, ?, ?, ?)",
                     (row["id"], row["expiry_date"], days_left, now_iso()),
                 )
-                sent += 1
-            else:
-                errors.append(f"{row['customer_name']}: {detail}")
-    result = {"sent": sent}
+            sent += 1
+        else:
+            errors.append(f"{row['customer_name']}: {detail}")
+    result = {"sent": sent, "failed": len(errors)}
     if errors:
         result["errors"] = errors
     return result
 
 
 def notification_scheduler() -> None:
+    retry_seconds = 15 * 60
     while True:
         try:
             settings = all_settings()
@@ -410,9 +475,17 @@ def notification_scheduler() -> None:
                 now = datetime.now()
                 current = now.strftime("%H:%M")
                 today = now.date().isoformat()
-                if current >= reminder_time and settings.get("last_notification_run") != today:
-                    set_setting("last_notification_run", today)
-                    run_due_notifications()
+                try:
+                    last_attempt = float(settings.get("last_notification_attempt") or 0)
+                except ValueError:
+                    last_attempt = 0
+                due = current >= reminder_time and settings.get("last_notification_run") != today
+                retry_due = time.time() - last_attempt >= retry_seconds
+                if due and retry_due:
+                    set_setting("last_notification_attempt", str(time.time()))
+                    result = run_due_notifications()
+                    if not result.get("errors"):
+                        set_setting("last_notification_run", today)
         except Exception:
             pass
         time.sleep(30)
@@ -426,6 +499,8 @@ app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
 def startup() -> None:
     global scheduler_started
     init_db()
+    ensure_setup_token()
+    secure_data_permissions()
     if not scheduler_started:
         scheduler_started = True
         threading.Thread(target=notification_scheduler, daemon=True).start()
@@ -450,7 +525,14 @@ def auth_status(session: Optional[str] = Cookie(default=None, alias=SESSION_COOK
 def setup(payload: SetupIn, response: Response) -> dict:
     if not needs_setup():
         raise HTTPException(409, "Setup is already complete")
+    if not setup_token_is_valid(payload.setup_token):
+        raise HTTPException(403, "Incorrect setup code")
     set_setting("admin_password_hash", hash_password(payload.password))
+    try:
+        SETUP_TOKEN_PATH.unlink(missing_ok=True)
+    except PermissionError:
+        pass
+    secure_data_permissions()
     response.set_cookie(
         SESSION_COOKIE,
         make_session(),
@@ -463,11 +545,14 @@ def setup(payload: SetupIn, response: Response) -> dict:
 
 
 @app.post("/api/login")
-def login(payload: LoginIn, response: Response) -> dict:
-    if rate_limited():
-        raise HTTPException(429, "Too many attempts; wait a few minutes")
-    if not password_is_valid(payload.password):
-        login_attempts.setdefault(client_key(), []).append(time.time())
+def login(payload: LoginIn, request: Request, response: Response) -> dict:
+    key = client_key(request)
+    if password_is_valid(payload.password):
+        login_attempts.pop(key, None)
+    else:
+        if rate_limited(key):
+            raise HTTPException(429, "Too many attempts; wait a few minutes")
+        record_failed_login(key)
         raise HTTPException(401, "Incorrect password")
     response.set_cookie(
         SESSION_COOKIE,
@@ -481,7 +566,8 @@ def login(payload: LoginIn, response: Response) -> dict:
 
 
 @app.post("/api/logout")
-def logout(response: Response) -> dict:
+def logout(response: Response, _: None = Depends(require_auth)) -> dict:
+    invalidate_sessions()
     response.delete_cookie(SESSION_COOKIE)
     return {"ok": True}
 
@@ -582,7 +668,7 @@ def insert_subscription(payload: SubscriptionIn) -> int:
                 payload.provider.strip(),
                 payload.host.strip(),
                 payload.username.strip(),
-                encrypt_secret(payload.password),
+                encrypt_secret(payload.password or ""),
                 payload.connections,
                 payload.start_date,
                 payload.expiry_date,
@@ -619,6 +705,14 @@ def update_subscription(subscription_id: int, payload: SubscriptionIn, _: None =
         customer = conn.execute("SELECT id FROM customers WHERE id = ?", (payload.customer_id,)).fetchone()
         if not customer:
             raise HTTPException(422, "Customer does not exist")
+        existing = conn.execute("SELECT password_encrypted FROM subscriptions WHERE id = ?", (subscription_id,)).fetchone()
+        if not existing:
+            raise HTTPException(404, "Subscription not found")
+        password_encrypted = (
+            existing["password_encrypted"]
+            if payload.password is None
+            else encrypt_secret(payload.password)
+        )
         cur = conn.execute(
             """
             UPDATE subscriptions SET
@@ -633,7 +727,7 @@ def update_subscription(subscription_id: int, payload: SubscriptionIn, _: None =
                 payload.provider.strip(),
                 payload.host.strip(),
                 payload.username.strip(),
-                encrypt_secret(payload.password),
+                password_encrypted,
                 payload.connections,
                 payload.start_date,
                 payload.expiry_date,
@@ -673,7 +767,11 @@ def reveal_password(subscription_id: int, _: None = Depends(require_auth)) -> di
         row = conn.execute("SELECT password_encrypted FROM subscriptions WHERE id = ?", (subscription_id,)).fetchone()
     if not row:
         raise HTTPException(404, "Subscription not found")
-    return {"password": decrypt_secret(row["password_encrypted"])}
+    try:
+        password = decrypt_secret(row["password_encrypted"])
+    except ValueError as exc:
+        raise HTTPException(409, "Stored password cannot be decrypted with the configured DATA_KEY") from exc
+    return {"password": password}
 
 
 @app.get("/api/dashboard")

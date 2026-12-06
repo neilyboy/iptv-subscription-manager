@@ -38,9 +38,15 @@ cd iptv-subscription-manager
 docker compose up -d --build
 ```
 
-Open `http://localhost:8010` or the host/IP where Docker is running.
+Open `http://localhost:8010` on the Docker host. Compose binds localhost only by default; use a HTTPS reverse proxy for LAN or remote access instead of exposing the plain HTTP port.
 
-On first launch, create an administrator password in the web UI. Then open **Settings** and configure:
+On first launch, the app generates a one-time setup code. Retrieve it on the Docker host:
+
+```bash
+docker compose exec iptv-manager cat /data/setup_token
+```
+
+Enter that code and create an administrator password in the web UI. The setup code is deleted after successful setup. Then open **Settings** and configure:
 
 1. **ntfy server URL** — for example `https://ntfy.example.com`
 2. **ntfy topic** — use a long random topic, not an obvious guessable name
@@ -66,10 +72,10 @@ Requires Python 3.11+.
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-uvicorn app.main:app --host 0.0.0.0 --port 8000
+uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-Then open `http://localhost:8000`.
+Then open `http://localhost:8000`. The first-run setup code is written to `data/setup_token` unless `SETUP_TOKEN` is set. Bind beyond localhost only behind HTTPS.
 
 ## Configuration
 
@@ -81,6 +87,7 @@ Optional environment variables:
 | --- | --- |
 | `DATA_DIR` | SQLite/encryption-key storage path. Defaults to `./data` locally or `/data` in Docker. |
 | `ADMIN_PASSWORD` | Fixed admin password. If set, first-run UI password setup is disabled. |
+| `SETUP_TOKEN` | Fixed one-time first-run setup code. If unset, a random code is generated in `data/setup_token` or `/data/setup_token`. |
 | `DATA_KEY` | Fernet encryption key for stored service passwords. Generate one before first use if you want to back it up independently. |
 | `COOKIE_SECURE` | Set to `true` when serving the app over HTTPS. |
 | `TZ` | Time zone used by the container for daily reminder timing. |
@@ -130,7 +137,9 @@ Do not commit real backups, exports, customer data, credentials, provider hosts,
 
 ## Security notes
 
-- The app is single-admin and protected by an HTTP-only session cookie.
+- The app is single-admin and protected by an HTTP-only session cookie; signing out invalidates existing sessions server-side.
+- First-run setup requires a one-time local setup code so another network client cannot claim a fresh installation.
+- The data directory, database, encryption key, and setup token are restricted to owner-only permissions on direct Linux installs.
 - Service passwords are encrypted at rest with Fernet.
 - ntfy access tokens are stored in the local SQLite settings table.
 - The web UI reveals a service password only when explicitly copying or editing it.

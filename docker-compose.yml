@@ -4,17 +4,20 @@ services:
     container_name: iptv-subscription-manager
     restart: unless-stopped
     ports:
-      - "8010:8000"
+      # Localhost-only by default. Put a HTTPS reverse proxy in front for LAN/remote access.
+      - "127.0.0.1:8010:8000"
     environment:
       DATA_DIR: /data
-      TZ: America/Chicago
+      TZ: ${TZ:-America/Chicago}
       # Set this to true when serving through HTTPS.
-      COOKIE_SECURE: "false"
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
       # Optional: use a fixed encryption key so it can be backed up separately.
       # Generate with: python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
-      # DATA_KEY: ""
+      DATA_KEY: ${DATA_KEY:-}
       # Optional: set this instead of completing first-run setup in the UI.
-      # ADMIN_PASSWORD: ""
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      # Optional: choose the one-time setup code instead of reading the generated file.
+      SETUP_TOKEN: ${SETUP_TOKEN:-}
     volumes:
       - iptv-manager-data:/data
 
