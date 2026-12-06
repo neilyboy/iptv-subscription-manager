@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.getenv("DATA_DIR", BASE_DIR.parent / "data"))
-DATA_DIR.mkdir(parents=True, exist_ok=True)
+DATA_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
 DB_PATH = DATA_DIR / "iptv-manager.db"
 SETUP_TOKEN_PATH = DATA_DIR / "setup_token"
 SESSION_COOKIE = "iptv_manager_session"
@@ -140,6 +140,12 @@ def all_settings() -> dict[str, str]:
     return data
 
 
+def write_private_file(path: Path, content: str) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as file:
+        file.write(content)
+
+
 def fernet() -> Fernet:
     key = os.getenv("DATA_KEY", "").strip()
     if not key:
@@ -148,8 +154,10 @@ def fernet() -> Fernet:
             key = key_path.read_text().strip()
         else:
             key = Fernet.generate_key().decode()
-            key_path.write_text(key)
-            key_path.chmod(0o600)
+            try:
+                write_private_file(key_path, key)
+            except FileExistsError:
+                key = key_path.read_text().strip()
     return Fernet(key.encode() if isinstance(key, str) else key)
 
 
@@ -204,8 +212,10 @@ def needs_setup() -> bool:
 def ensure_setup_token() -> None:
     if not needs_setup() or os.getenv("SETUP_TOKEN") or SETUP_TOKEN_PATH.exists():
         return
-    SETUP_TOKEN_PATH.write_text(secrets.token_urlsafe(24))
-    SETUP_TOKEN_PATH.chmod(0o600)
+    try:
+        write_private_file(SETUP_TOKEN_PATH, secrets.token_urlsafe(24))
+    except FileExistsError:
+        pass
 
 
 def setup_token_is_valid(supplied: str) -> bool:
