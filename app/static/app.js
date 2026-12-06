@@ -33,7 +33,11 @@ async function api(path, options = {}) {
     let detail = `HTTP ${response.status}`;
     try {
       const body = await response.json();
-      detail = body.detail || detail;
+      if (Array.isArray(body.detail)) {
+        detail = body.detail.map(item => item.msg || JSON.stringify(item)).join('; ');
+      } else if (body.detail) {
+        detail = typeof body.detail === 'string' ? body.detail : JSON.stringify(body.detail);
+      }
     } catch (_) {}
     if (response.status === 401) showAuth(false);
     throw new Error(detail);
@@ -58,6 +62,9 @@ function showAuth(setupRequired) {
     : 'Sign in to manage subscriptions.';
   $('#auth-button').textContent = setupRequired ? 'Create password' : 'Sign in';
   $('#auth-password').autocomplete = setupRequired ? 'new-password' : 'current-password';
+  $('#setup-token-field').classList.toggle('hidden', !setupRequired);
+  $('#setup-token-help').classList.toggle('hidden', !setupRequired);
+  $('#auth-setup-token').required = setupRequired;
   $('#auth-form').dataset.mode = setupRequired ? 'setup' : 'login';
   $('#auth-password').focus();
 }
@@ -204,8 +211,8 @@ function closeModal() {
 
 function modalShell(title, body) {
   $('#modal-root').innerHTML = `
-    <div class="modal-backdrop" data-action="close-modal">
-      <div class="modal" role="dialog" aria-modal="true" onclick="event.stopPropagation()">
+    <div class="modal-backdrop">
+      <div class="modal" role="dialog" aria-modal="true">
         <div class="modal-head"><h2>${title}</h2><button class="close" data-action="close-modal" aria-label="Close">×</button></div>
         ${body}
       </div>
@@ -257,10 +264,14 @@ async function openSubscriptionModal(service = null, presetCustomer = null) {
     return;
   }
   let password = '';
+  let passwordLoadFailed = false;
   if (service?.has_password) {
     try {
       password = (await api(`/api/subscriptions/${service.id}/password`)).password || '';
-    } catch (_) {}
+      passwordLoadFailed = !password;
+    } catch (_) {
+      passwordLoadFailed = true;
+    }
   }
   modalShell(service ? 'Edit service' : 'Add service', `
     <form id="subscription-form">
@@ -270,7 +281,8 @@ async function openSubscriptionModal(service = null, presetCustomer = null) {
         <label>Provider<input name="provider" value="${escapeHtml(service?.provider || '')}" placeholder="Supplier or panel name"></label>
         <label>Host / portal<input name="host" value="${escapeHtml(service?.host || '')}" placeholder="http://example.com:8080"></label>
         <label>Username<input name="username" value="${escapeHtml(service?.username || '')}"></label>
-        <label>Password<input name="password" type="password" autocomplete="off" value="${escapeHtml(password)}"></label>
+        <label>Password<input name="password" type="password" autocomplete="off" value="${escapeHtml(password)}" ${passwordLoadFailed ? 'disabled' : ''}></label>
+        ${passwordLoadFailed ? '<p class="muted small wide">The saved password could not be loaded, so it is disabled here and will be preserved unchanged.</p>' : ''}
         <label>Connections<input name="connections" type="number" min="1" max="100" value="${service?.connections || 1}"></label>
         <label>Cost<input name="cost" type="number" min="0" step="0.01" value="${service?.cost ?? ''}"></label>
         <label>Start date<input name="start_date" type="date" value="${escapeHtml(service?.start_date || '')}"></label>
@@ -289,6 +301,7 @@ async function openSubscriptionModal(service = null, presetCustomer = null) {
     event.preventDefault();
     const form = new FormData(event.target);
     const data = Object.fromEntries(form);
+    if (passwordLoadFailed) delete data.password;
     data.customer_id = Number(data.customer_id);
     data.connections = Number(data.connections || 1);
     data.cost = data.cost === '' ? null : Number(data.cost);
@@ -400,10 +413,12 @@ function bindEvents() {
     event.preventDefault();
     const mode = event.target.dataset.mode;
     const password = $('#auth-password').value;
+    const payload = { password };
+    if (mode === 'setup') payload.setup_token = $('#auth-setup-token').value;
     try {
       await api(mode === 'setup' ? '/api/setup' : '/api/login', {
         method: 'POST',
-        body: JSON.stringify({ password }),
+        body: JSON.stringify(payload),
       });
       $('#auth-password').value = '';
       await showApp();
@@ -425,6 +440,7 @@ function bindEvents() {
   });
   $('#settings-form').addEventListener('submit', saveSettings);
   document.addEventListener('click', event => {
+    if (event.target.classList?.contains('modal-backdrop')) closeModal();
     const button = event.target.closest('[data-action]');
     if (button) handleAction(button);
   });

@@ -15,6 +15,11 @@
       <h1>IPTV Manager</h1>
       <p id="auth-copy">Sign in to manage subscriptions.</p>
       <form id="auth-form">
+        <label id="setup-token-field" class="hidden">
+          Setup code
+          <input id="auth-setup-token" type="password" autocomplete="off">
+        </label>
+        <p id="setup-token-help" class="muted small hidden">Find the one-time setup code in <code>data/setup_token</code> on the host, or in Docker with <code>docker compose exec iptv-manager cat /data/setup_token</code>.</p>
         <label>
           Password
           <input id="auth-password" type="password" autocomplete="current-password" required>
