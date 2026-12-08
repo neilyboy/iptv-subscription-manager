@@ -297,6 +297,12 @@ tr:last-child td { border-bottom: 0; }
 .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: .85rem; }
 .form-grid .wide { grid-column: 1 / -1; }
 .form-actions { display: flex; justify-content: flex-end; gap: .65rem; margin-top: 1rem; }
+.verify-row { display: flex; align-items: center; gap: .7rem; flex-wrap: wrap; }
+.verify-result { border: 1px solid var(--line); border-radius: 10px; padding: .7rem .85rem; font-size: .9rem; display: flex; align-items: center; justify-content: space-between; gap: .7rem; flex-wrap: wrap; }
+.verify-result.success { border-color: var(--green-strong); background: var(--green-soft); }
+.verify-result.error { border-color: var(--red); background: rgba(242, 109, 109, 0.1); }
+.verify-result.hidden { display: none; }
+.ghost.small { padding: .3rem .65rem; font-size: .82rem; }
 
 #toast-root {
   position: fixed;
