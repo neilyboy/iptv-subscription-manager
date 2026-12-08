@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import json
 import os
 import re
 import secrets
@@ -384,26 +385,44 @@ def normalize_provider_host(host: str) -> str:
     return host
 
 
+MAX_PROVIDER_RESPONSE = 1024 * 1024
+
+
 def verify_provider_account(host: str, username: str, password: str) -> dict:
     host = normalize_provider_host(host)
-    parsed = urlparse(host)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+    try:
+        parsed = urlparse(host)
+        hostname = parsed.hostname
+    except ValueError:
+        return {"ok": False, "error": "Host must be a valid http(s) URL"}
+    if parsed.scheme not in ("http", "https") or not hostname:
         return {"ok": False, "error": "Host must be a valid http(s) URL"}
     base = f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}"
+    insecure = parsed.scheme == "http"
     try:
         response = requests.get(
             f"{base}/player_api.php",
             params={"username": username, "password": password},
             timeout=10,
+            stream=True,
         )
     except requests.RequestException as exc:
         return {"ok": False, "host": base, "error": f"Provider unreachable ({exc.__class__.__name__})"}
-    if response.status_code in (401, 403):
-        return {"ok": False, "host": base, "error": f"Provider rejected the login (HTTP {response.status_code})"}
-    if not 200 <= response.status_code < 300:
-        return {"ok": False, "host": base, "error": f"Provider returned HTTP {response.status_code}"}
     try:
-        data = response.json()
+        if response.status_code in (401, 403):
+            return {"ok": False, "host": base, "error": f"Provider rejected the login (HTTP {response.status_code})"}
+        if not 200 <= response.status_code < 300:
+            return {"ok": False, "host": base, "error": f"Provider returned HTTP {response.status_code}"}
+        try:
+            content = response.raw.read(MAX_PROVIDER_RESPONSE + 1, decode_content=True)
+        except requests.RequestException as exc:
+            return {"ok": False, "host": base, "error": f"Provider response failed ({exc.__class__.__name__})"}
+    finally:
+        response.close()
+    if len(content) > MAX_PROVIDER_RESPONSE:
+        return {"ok": False, "host": base, "error": "Provider response was too large"}
+    try:
+        data = json.loads(content.decode("utf-8", "replace"))
     except ValueError:
         return {"ok": False, "host": base, "error": "Provider did not return Xtream-style JSON; this panel may not support verification"}
     user_info = data.get("user_info") if isinstance(data, dict) else None
@@ -416,7 +435,7 @@ def verify_provider_account(host: str, username: str, password: str) -> dict:
     exp_raw = user_info.get("exp_date")
     if exp_raw not in (None, "", "null"):
         try:
-            expiry_date = datetime.utcfromtimestamp(int(exp_raw)).date().isoformat()
+            expiry_date = datetime.fromtimestamp(int(exp_raw)).date().isoformat()
         except (ValueError, TypeError, OSError, OverflowError):
             expiry_date = None
 
@@ -429,6 +448,7 @@ def verify_provider_account(host: str, username: str, password: str) -> dict:
     return {
         "ok": True,
         "host": base,
+        "insecure": insecure,
         "status": str(user_info.get("status") or ""),
         "expiry_date": expiry_date,
         "max_connections": as_int(user_info.get("max_connections")),

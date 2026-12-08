@@ -304,6 +304,10 @@ async function openSubscriptionModal(service = null, presetCustomer = null) {
     </form>`);
   const verifyBtn = $('#verify-provider-btn');
   const verifyBox = $('#verify-result');
+  const formEl = $('#subscription-form');
+  ['host', 'username', 'password'].forEach(name => {
+    formEl.elements[name].addEventListener('input', () => verifyBox.classList.add('hidden'));
+  });
   verifyBtn.addEventListener('click', async () => {
     const form = $('#subscription-form');
     const host = form.elements.host.value.trim();
@@ -356,6 +360,7 @@ function renderVerifyResult(result, form, box) {
   }
   box.className = 'verify-result wide success';
   const parts = [];
+  if (result.insecure) parts.push('<em>plain HTTP — credentials visible on the network; prefer an https:// host when the panel supports it</em>');
   if (result.status) parts.push(`status ${escapeHtml(result.status)}`);
   if (result.expiry_date) parts.push(`expires ${escapeHtml(result.expiry_date)}`);
   if (result.max_connections !== null && result.max_connections !== undefined) {
@@ -381,6 +386,9 @@ function reportVerification(verification) {
     toast(`Provider mismatch: ${verification.warnings.join('; ')}`, 'error');
   } else {
     toast('Verified with provider — expiry and connections match');
+  }
+  if (verification.insecure) {
+    toast('Note: verification used plain HTTP — use an https:// host when the panel supports it', 'error');
   }
 }
 
