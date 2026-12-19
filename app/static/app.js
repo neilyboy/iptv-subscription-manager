@@ -291,12 +291,46 @@ async function openSubscriptionModal(service = null, presetCustomer = null) {
         <label class="wide">Reminder override<input name="reminder_days" value="${escapeHtml(service?.reminder_days || '')}" placeholder="Blank uses global days; example: 21,7,1,0"></label>
         <label class="wide">Notes<textarea name="notes">${escapeHtml(service?.notes || '')}</textarea></label>
         <label class="switch-row wide"><span><strong>Active</strong><small>Inactive services are hidden from reminders</small></span><input name="active" type="checkbox" ${service?.active === false ? '' : 'checked'}></label>
+        <div class="verify-row wide">
+          <button class="ghost" type="button" id="verify-provider-btn">Verify with provider</button>
+          <span class="muted small">Checks the host's Xtream API and can fill expiry and connections for you.</span>
+        </div>
+        <div id="verify-result" class="verify-result wide hidden"></div>
       </div>
       <div class="form-actions">
         <button class="ghost" type="button" data-action="close-modal">Cancel</button>
         <button class="primary" type="submit">${service ? 'Save service' : 'Add service'}</button>
       </div>
     </form>`);
+  const verifyBtn = $('#verify-provider-btn');
+  const verifyBox = $('#verify-result');
+  const formEl = $('#subscription-form');
+  ['host', 'username', 'password'].forEach(name => {
+    formEl.elements[name].addEventListener('input', () => verifyBox.classList.add('hidden'));
+  });
+  verifyBtn.addEventListener('click', async () => {
+    const form = $('#subscription-form');
+    const host = form.elements.host.value.trim();
+    const username = form.elements.username.value.trim();
+    const password = form.elements.password.value;
+    if (!host || !username || !password) {
+      toast('Enter host, username, and password to verify', 'error');
+      return;
+    }
+    verifyBtn.disabled = true;
+    verifyBox.classList.remove('hidden');
+    verifyBox.className = 'verify-result wide';
+    verifyBox.textContent = 'Contacting provider…';
+    try {
+      const result = await api('/api/provider/verify', { method: 'POST', body: JSON.stringify({ host, username, password }) });
+      renderVerifyResult(result, form, verifyBox);
+    } catch (error) {
+      verifyBox.className = 'verify-result wide error';
+      verifyBox.textContent = `Verification failed: ${error.message}`;
+    } finally {
+      verifyBtn.disabled = false;
+    }
+  });
   $('#subscription-form').addEventListener('submit', async event => {
     event.preventDefault();
     const form = new FormData(event.target);
@@ -307,13 +341,55 @@ async function openSubscriptionModal(service = null, presetCustomer = null) {
     data.cost = data.cost === '' ? null : Number(data.cost);
     data.active = form.has('active');
     try {
-      if (service) await api(`/api/subscriptions/${service.id}`, { method: 'PUT', body: JSON.stringify(data) });
-      else await api('/api/subscriptions', { method: 'POST', body: JSON.stringify(data) });
+      let saved;
+      if (service) saved = await api(`/api/subscriptions/${service.id}`, { method: 'PUT', body: JSON.stringify(data) });
+      else saved = await api('/api/subscriptions', { method: 'POST', body: JSON.stringify(data) });
       closeModal();
       toast(service ? 'Service updated' : 'Service added');
+      if (saved?.verification) reportVerification(saved.verification);
       await loadAll();
     } catch (error) { toast(error.message, 'error'); }
   });
+}
+
+function renderVerifyResult(result, form, box) {
+  if (!result.ok) {
+    box.className = 'verify-result wide error';
+    box.textContent = `Verification failed: ${result.error || 'Unknown error'}`;
+    return;
+  }
+  box.className = 'verify-result wide success';
+  const parts = [];
+  if (result.insecure) parts.push('<em>plain HTTP — credentials visible on the network; prefer an https:// host when the panel supports it</em>');
+  if (result.status) parts.push(`status ${escapeHtml(result.status)}`);
+  if (result.expiry_date) parts.push(`expires ${escapeHtml(result.expiry_date)}`);
+  if (result.max_connections !== null && result.max_connections !== undefined) {
+    parts.push(`max ${result.max_connections} connection${result.max_connections === 1 ? '' : 's'}`);
+  }
+  if (result.active_connections !== null && result.active_connections !== undefined) parts.push(`${result.active_connections} in use`);
+  if (result.is_trial) parts.push('trial account');
+  box.innerHTML = `<div><strong>Verified:</strong> ${parts.join(' · ') || 'credentials accepted'}</div>
+    <button class="ghost small" type="button" id="verify-apply">Apply expiry &amp; connections to form</button>`;
+  $('#verify-apply').addEventListener('click', () => {
+    if (result.expiry_date) form.elements.expiry_date.value = result.expiry_date;
+    if (result.max_connections) form.elements.connections.value = result.max_connections;
+    toast('Form updated from provider data');
+  });
+}
+
+function reportVerification(verification) {
+  if (!verification.ok) {
+    toast(`Provider verification failed: ${verification.error || 'unknown error'} — review the saved details`, 'error');
+    return;
+  }
+  if (verification.warnings?.length) {
+    toast(`Provider mismatch: ${verification.warnings.join('; ')}`, 'error');
+  } else {
+    toast('Verified with provider — expiry and connections match');
+  }
+  if (verification.insecure) {
+    toast('Note: verification used plain HTTP — use an https:// host when the panel supports it', 'error');
+  }
 }
 
 async function copyPassword(id) {

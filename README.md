@@ -21,6 +21,9 @@ ntfy is a good fit here because publishing a notification is a simple HTTP reque
   - start and expiry dates
   - cost, renewal URL, and notes
   - active/inactive state
+- Xtream provider verification:
+  - **Verify with provider** button in the service form queries the host's `player_api.php` and shows the real account status, expiry date, and max/active connections, with one click to apply them to the form
+  - saving a service with host/username/password automatically re-verifies and warns when the entered expiry date or connection count does not match what the provider reports
 - Dashboard with active services, total connections, expiring services, and overdue services
 - Global reminder schedule such as `30,14,7,3,1,0`
 - Optional per-service reminder overrides

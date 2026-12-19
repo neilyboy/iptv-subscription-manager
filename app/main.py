@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import json
 import os
 import re
 import secrets
@@ -9,7 +10,7 @@ import time
 from datetime import date, datetime
 from pathlib import Path
 from typing import Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import requests
 from cryptography.fernet import Fernet
@@ -320,6 +321,12 @@ class SubscriptionIn(BaseModel):
     active: bool = True
 
 
+class ProviderVerifyIn(BaseModel):
+    host: str = Field(min_length=1, max_length=300)
+    username: str = Field(min_length=1, max_length=200)
+    password: str = Field(min_length=1, max_length=200)
+
+
 class SettingsIn(BaseModel):
     ntfy_server: Optional[str] = None
     ntfy_topic: Optional[str] = None
@@ -369,6 +376,108 @@ def validate_date(value: str, field: str) -> None:
         date.fromisoformat(value)
     except ValueError:
         raise HTTPException(422, f"{field} must be a valid YYYY-MM-DD date")
+
+
+def normalize_provider_host(host: str) -> str:
+    host = host.strip().rstrip("/")
+    if host and not re.match(r"^https?://", host, re.IGNORECASE):
+        host = f"http://{host}"
+    return host
+
+
+MAX_PROVIDER_RESPONSE = 1024 * 1024
+
+
+def verify_provider_account(host: str, username: str, password: str) -> dict:
+    host = normalize_provider_host(host)
+    try:
+        parsed = urlparse(host)
+        hostname = parsed.hostname
+    except ValueError:
+        return {"ok": False, "error": "Host must be a valid http(s) URL"}
+    if parsed.scheme not in ("http", "https") or not hostname:
+        return {"ok": False, "error": "Host must be a valid http(s) URL"}
+    base = f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}"
+    insecure = parsed.scheme == "http"
+    try:
+        response = requests.get(
+            f"{base}/player_api.php",
+            params={"username": username, "password": password},
+            timeout=10,
+            stream=True,
+        )
+    except requests.RequestException as exc:
+        return {"ok": False, "host": base, "error": f"Provider unreachable ({exc.__class__.__name__})"}
+    try:
+        if response.status_code in (401, 403):
+            return {"ok": False, "host": base, "error": f"Provider rejected the login (HTTP {response.status_code})"}
+        if not 200 <= response.status_code < 300:
+            return {"ok": False, "host": base, "error": f"Provider returned HTTP {response.status_code}"}
+        try:
+            content = response.raw.read(MAX_PROVIDER_RESPONSE + 1, decode_content=True)
+        except requests.RequestException as exc:
+            return {"ok": False, "host": base, "error": f"Provider response failed ({exc.__class__.__name__})"}
+    finally:
+        response.close()
+    if len(content) > MAX_PROVIDER_RESPONSE:
+        return {"ok": False, "host": base, "error": "Provider response was too large"}
+    try:
+        data = json.loads(content.decode("utf-8", "replace"))
+    except ValueError:
+        return {"ok": False, "host": base, "error": "Provider did not return Xtream-style JSON; this panel may not support verification"}
+    user_info = data.get("user_info") if isinstance(data, dict) else None
+    if not isinstance(user_info, dict):
+        return {"ok": False, "host": base, "error": "Provider response did not include account info"}
+    if str(user_info.get("auth", "0")) != "1":
+        return {"ok": False, "host": base, "error": "Provider rejected these credentials"}
+
+    expiry_date = None
+    exp_raw = user_info.get("exp_date")
+    if exp_raw not in (None, "", "null"):
+        try:
+            expiry_date = datetime.fromtimestamp(int(exp_raw)).date().isoformat()
+        except (ValueError, TypeError, OSError, OverflowError):
+            expiry_date = None
+
+    def as_int(value) -> Optional[int]:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    return {
+        "ok": True,
+        "host": base,
+        "insecure": insecure,
+        "status": str(user_info.get("status") or ""),
+        "expiry_date": expiry_date,
+        "max_connections": as_int(user_info.get("max_connections")),
+        "active_connections": as_int(user_info.get("active_cons")),
+        "is_trial": str(user_info.get("is_trial", "0")) == "1",
+    }
+
+
+def verification_warnings(result: dict, expiry_date: str, connections: int) -> list[str]:
+    warnings: list[str] = []
+    if not result.get("ok"):
+        return warnings
+    if result.get("expiry_date") and result["expiry_date"] != expiry_date:
+        warnings.append(f"provider expiry {result['expiry_date']} differs from entered {expiry_date}")
+    max_connections = result.get("max_connections")
+    if max_connections and connections and max_connections != connections:
+        warnings.append(f"provider allows {max_connections} connection(s) but {connections} entered")
+    status_text = (result.get("status") or "").lower()
+    if status_text and status_text != "active":
+        warnings.append(f"provider account status is {result['status']}")
+    return warnings
+
+
+def verify_subscription_credentials(payload: SubscriptionIn, password: Optional[str]) -> Optional[dict]:
+    if not (payload.host.strip() and payload.username.strip() and password):
+        return None
+    result = verify_provider_account(payload.host, payload.username.strip(), password)
+    result["warnings"] = verification_warnings(result, payload.expiry_date, payload.connections)
+    return result
 
 
 def ntfy_configured(settings: dict[str, str]) -> bool:
@@ -694,6 +803,11 @@ def insert_subscription(payload: SubscriptionIn) -> int:
         return int(cur.lastrowid)
 
 
+@app.post("/api/provider/verify")
+def provider_verify(payload: ProviderVerifyIn, _: None = Depends(require_auth)) -> dict:
+    return verify_provider_account(payload.host, payload.username.strip(), payload.password)
+
+
 @app.post("/api/subscriptions", status_code=201)
 def create_subscription(payload: SubscriptionIn, _: None = Depends(require_auth)) -> dict:
     subscription_id = insert_subscription(payload)
@@ -705,7 +819,11 @@ def create_subscription(payload: SubscriptionIn, _: None = Depends(require_auth)
             """,
             (subscription_id,),
         ).fetchone()
-    return row_to_subscription(row)
+    item = row_to_subscription(row)
+    verification = verify_subscription_credentials(payload, payload.password)
+    if verification:
+        item["verification"] = verification
+    return item
 
 
 @app.put("/api/subscriptions/{subscription_id}")
@@ -759,7 +877,17 @@ def update_subscription(subscription_id: int, payload: SubscriptionIn, _: None =
             """,
             (subscription_id,),
         ).fetchone()
-    return row_to_subscription(row)
+    item = row_to_subscription(row)
+    verify_password = payload.password
+    if verify_password is None and password_encrypted:
+        try:
+            verify_password = decrypt_secret(password_encrypted)
+        except ValueError:
+            verify_password = None
+    verification = verify_subscription_credentials(payload, verify_password)
+    if verification:
+        item["verification"] = verification
+    return item
 
 
 @app.delete("/api/subscriptions/{subscription_id}")
